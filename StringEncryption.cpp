@@ -16,6 +16,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Metadata.h"
@@ -23,10 +24,12 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -705,6 +708,195 @@ namespace {
         return false;
     }
 
+    // Attach the libc attributes the optimizer would attach later.
+    //
+    // The obfuscator is hooked at PipelineStartEP (registration/PluginEntry.cpp),
+    // so it runs BEFORE InferFunctionAttrs at every -O level. At that point a
+    // libc declaration still carries nothing useful:
+    //
+    //     declare dso_local i32 @puts(ptr noundef)
+    //
+    // stringPointerEscapes() below asks CallBase::doesNotCapture() to tell a
+    // consumer that merely reads the string (puts/printf/strcmp) from one that
+    // may retain the pointer. Without these attributes every ordinary string
+    // use reads as an escape, which would push essentially all literals onto
+    // the stable-global path: correct, but it would leave plaintext resident in
+    // .data for the process lifetime and disable the ChaCha path's lazy
+    // placement and scrub-before-ret. So seed the attributes here, using LLVM's
+    // own table rather than a hand-maintained name list.
+    //
+    // inferNonMandatoryLibFuncAttrs() gates itself on TLI.getLibFunc() + has(),
+    // so it is a no-op for anything that is not a recognised libcall, and the
+    // TargetLibraryInfo(Impl, &F) form honours -fno-builtin / no-builtins. Only
+    // declarations are touched, and only attributes InferFunctionAttrs would
+    // have added a few passes later, so this does not change program semantics.
+    // Returns true if any declaration was actually modified, so the caller can
+    // keep PreservedAnalyses honest even when no string ends up encrypted.
+    static bool inferLibFuncAttrsForEscapeAnalysis(Module& M) {
+        TargetLibraryInfoImpl TLII(M.getTargetTriple());
+        bool Changed = false;
+        for (Function& F : M) {
+            if (!F.isDeclaration()) continue;
+            TargetLibraryInfo TLI(TLII, &F);
+            Changed |= inferNonMandatoryLibFuncAttrs(F, TLI);
+        }
+        return Changed;
+    }
+
+    // True if every user of the alloca is a plain load/store-through-it (or a
+    // lifetime/debug marker), i.e. the slot's own address never leaves the frame.
+    static bool allocaAddressStaysLocal(const AllocaInst* AI) {
+        for (const Use& U : AI->uses()) {
+            const User* Usr = U.getUser();
+            if (isa<LoadInst>(Usr)) continue;
+            if (isa<StoreInst>(Usr)) {
+                if (U.getOperandNo() == 1) continue; // slot is the pointer operand
+                return false;                        // slot address itself stored
+            }
+            if (auto* II = dyn_cast<IntrinsicInst>(Usr)) {
+                switch (II->getIntrinsicID()) {
+                case Intrinsic::lifetime_start:
+                case Intrinsic::lifetime_end:
+                case Intrinsic::dbg_declare:
+                case Intrinsic::dbg_value:
+                case Intrinsic::dbg_assign:
+                case Intrinsic::dbg_label:
+                    continue;
+                default:
+                    return false;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /// True if a pointer derived from GV can outlive the frame of the function
+    /// that decrypts it. Such strings must not be rewritten to a per-call stack
+    /// buffer (see encryptStrings* RAUW) - the pointer would dangle.
+    ///
+    /// Deliberately not PointerMayBeCaptured: the pass runs pre-optimisation,
+    /// where `const char *a = "lit"` is `store ptr @.str, ptr %a` into a local
+    /// alloca. That is benign (the slot never escapes) and must keep the stack
+    /// path, so stores into non-escaping local allocas are followed through
+    /// their loads instead of being counted as captures.
+    ///
+    /// Requires inferLibFuncAttrsForEscapeAnalysis() to have run, since the
+    /// call-argument rule reads capture attributes.
+    ///
+    /// LIMITATION: a callee defined in this module still carries no capture
+    /// attribute at this pipeline position, so a string handed to one of the
+    /// program's own helpers reads as escaping and takes the stable-global
+    /// route. That is correct but gives up the stack path's scrub for those
+    /// strings; recursing into same-module callee bodies would recover them.
+    static bool stringPointerEscapes(GlobalVariable* GV) {
+        constexpr size_t MaxItems = 512;
+        SmallVector<const Value*, 32> Work;
+        // SmallPtrSet caps its inline size; 32 is the largest it accepts.
+        SmallPtrSet<const Value*, 32> Seen;
+        auto Push = [&](const Value* V) { if (Seen.insert(V).second) Work.push_back(V); };
+        Push(GV);
+        while (!Work.empty()) {
+            if (Seen.size() > MaxItems) return true;
+            const Value* V = Work.pop_back_val();
+            for (const Use& U : V->uses()) {
+                const User* Usr = U.getUser();
+                if (const auto* CE = dyn_cast<ConstantExpr>(Usr)) {
+                    switch (CE->getOpcode()) {
+                    case Instruction::GetElementPtr:
+                    case Instruction::BitCast:
+                    case Instruction::AddrSpaceCast:
+                        Push(CE);
+                        continue;
+                    default:
+                        return true; // ptrtoint & friends
+                    }
+                }
+                if (isa<GetElementPtrInst>(Usr) || isa<BitCastInst>(Usr) ||
+                    isa<AddrSpaceCastInst>(Usr) || isa<PHINode>(Usr) ||
+                    isa<SelectInst>(Usr) || isa<FreezeInst>(Usr)) {
+                    // select condition cannot be a pointer; value operands only.
+                    Push(Usr);
+                    continue;
+                }
+                if (isa<LoadInst>(Usr)) continue;   // reading the string
+                if (isa<ICmpInst>(Usr)) continue;
+                if (const auto* SI = dyn_cast<StoreInst>(Usr)) {
+                    if (U.getOperandNo() == 1) continue; // writing into the buffer
+                    auto* AI = dyn_cast<AllocaInst>(SI->getPointerOperand()->stripPointerCasts());
+                    if (!AI || AI->getFunction() != SI->getFunction() ||
+                        !allocaAddressStaysLocal(AI))
+                        return true;
+                    // Benign `const char *a = "lit"`: the pointer lives on in
+                    // whatever is loaded back from the slot.
+                    for (const User* AU : AI->users())
+                        if (isa<LoadInst>(AU)) Push(AU);
+                    continue;
+                }
+                if (const auto* CB = dyn_cast<CallBase>(Usr)) {
+                    if (const auto* II = dyn_cast<IntrinsicInst>(CB)) {
+                        switch (II->getIntrinsicID()) {
+                        case Intrinsic::lifetime_start:
+                        case Intrinsic::lifetime_end:
+                        case Intrinsic::dbg_declare:
+                        case Intrinsic::dbg_value:
+                        case Intrinsic::dbg_assign:
+                        case Intrinsic::dbg_label:
+                            continue;
+                        default:
+                            break;
+                        }
+                    }
+                    if (!CB->isArgOperand(&U)) return true; // callee / bundle operand
+                    unsigned ArgNo = CB->getArgOperandNo(&U);
+                    if (!CB->doesNotCapture(ArgNo)) return true;
+                    // `returned` args flow back out through the call result.
+                    if (CB->paramHasAttr(ArgNo, Attribute::Returned)) Push(CB);
+                    continue;
+                }
+                return true; // ret, resume, atomics, GlobalValue users, unknown
+            }
+        }
+        return false;
+    }
+
+    // Decide which global a candidate string is encrypted under. A non-local
+    // (clang-cl: linkonce_odr) string that needs a stable address - persistent
+    // or escaping - cannot be decrypted in place under shared ODR storage, so it
+    // is cloned to a private global first, which is only legal when unnamed_addr
+    // lets address identity go. Returns nullptr to leave the string plaintext.
+    static GlobalVariable* privatizeIfNeeded(GlobalVariable* GV) {
+        if (GV->hasLocalLinkage()) return GV;
+        if (!hasPersistentStringUsers(GV) && !stringPointerEscapes(GV)) return GV;
+        if (!GV->isDiscardableIfUnused() ||
+            GV->getUnnamedAddr() != GlobalValue::UnnamedAddr::Global)
+            return nullptr;
+        // llvm.used / llvm.compiler.used pin the original, so RAUW would leave
+        // it alive and we would emit the plaintext alongside the encrypted
+        // clone. Leave such a string alone. (Guarded on the named globals
+        // existing at all, so the common module pays one lookup, not a walk.)
+        Module& Mod = *GV->getParent();
+        if (Mod.getNamedGlobal("llvm.used") ||
+            Mod.getNamedGlobal("llvm.compiler.used")) {
+            SmallVector<GlobalValue*, 8> Pinned;
+            collectUsedGlobalVariables(Mod, Pinned, /*CompilerUsed=*/false);
+            collectUsedGlobalVariables(Mod, Pinned, /*CompilerUsed=*/true);
+            GlobalValue* Self = GV;
+            if (is_contained(Pinned, Self)) return nullptr;
+        }
+
+        auto* Clone = new GlobalVariable(*GV->getParent(), GV->getValueType(),
+            /*isConstant=*/true, GlobalValue::PrivateLinkage,
+            GV->getInitializer(), "", nullptr, GV->getThreadLocalMode(),
+            GV->getAddressSpace());
+        Clone->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+        Clone->setAlignment(GV->getAlign().value_or(Align(1)));
+        Clone->copyMetadata(GV, /*Offset=*/0);
+        GV->replaceAllUsesWith(Clone);
+        if (GV->use_empty()) GV->eraseFromParent();
+        return Clone;
+    }
+
     bool StrEncImpl::shouldEncrypt(GlobalVariable& GV, int minLength) {
         if (!GV.hasInitializer() || !GV.isConstant()) return false;
         // Explicit sections can hold linker/toolchain metadata, not runtime strings.
@@ -715,9 +907,9 @@ namespace {
         // covers private/internal AND linkonce_odr (how clang-cl emits string literals on
         // Windows) while still excluding external/weak ABI symbols.
         if (!GV.isDiscardableIfUnused()) return false;
-        // ODR-coalesced storage could otherwise be decrypted independently by
-        // multiple translation-unit constructors, each with a different key.
-        if (!GV.hasLocalLinkage() && hasPersistentStringUsers(&GV)) return false;
+        // ODR-coalesced storage decrypted in place by several TUs' constructors
+        // (different keys) would be corrupted; privatizeIfNeeded() handles that
+        // for non-local strings needing a stable address (clone, or skip).
         auto* CDA = dyn_cast<ConstantDataArray>(GV.getInitializer());
         if (!CDA || !CDA->isCString()) return false;
 
@@ -873,8 +1065,9 @@ namespace {
             RowTy = StructType::get(C, {P, Type::getInt32Ty(C), P, Type::getInt8Ty(C)});
         }
         bool add(GlobalVariable* GV, GlobalVariable* Cipher,
-                 GlobalVariable* Nonce = nullptr, uint8_t Key = 0) {
-            if (!hasPersistentStringUsers(GV)) return false;
+                 GlobalVariable* Nonce = nullptr, uint8_t Key = 0,
+                 bool Force = false) {
+            if (!Force && !hasPersistentStringUsers(GV)) return false;
             auto& C = M.getContext();
             GV->setConstant(false);
             GV->setInitializer(Cipher->getInitializer());
@@ -921,9 +1114,20 @@ namespace {
             auto* Index = B.CreatePHI(B.getInt32Ty(), 2);
             Index->addIncoming(B.getInt32(0), Entry);
             auto* Row = B.CreateInBoundsGEP(TableTy, Table, {B.getInt32(0), Index});
+            // Volatile on purpose. The table, ciphertext and key are all
+            // compile-time constants, so GlobalOpt's static-constructor
+            // Evaluator can otherwise run this ctor at compile time, write the
+            // decrypted bytes back into each global's initializer and delete
+            // the ctor -- shipping plaintext in the binary. It did exactly that
+            // for the XOR cipher at -O2. Evaluator refuses any volatile access
+            // (Evaluator.cpp: "no volatile accesses"), so one volatile load
+            // keeps the whole ctor opaque for every cipher, rather than relying
+            // on the decrypt stub being too complex to evaluate.
             auto Load = [&](unsigned Field) {
-                return B.CreateLoad(RowTy->getElementType(Field),
+                LoadInst* L = B.CreateLoad(RowTy->getElementType(Field),
                     B.CreateStructGEP(RowTy, Row, Field));
+                L->setVolatile(true);
+                return L;
             };
             Value* Dst = Load(0);
             Value* Len = Load(1);
@@ -979,11 +1183,16 @@ namespace {
         std::vector<Candidate> Cands;
 
         unsigned idx = 0;
-        for (GlobalVariable& GV : M.globals()) {
-            if (!shouldEncrypt(GV, Ctx.Cfg.minLength)) continue;
-            auto* CDA = dyn_cast<ConstantDataArray>(GV.getInitializer());
+        // Snapshot first: privatizeIfNeeded() adds/erases globals.
+        SmallVector<GlobalVariable*, 32> Raw;
+        for (GlobalVariable& GV : M.globals())
+            if (shouldEncrypt(GV, Ctx.Cfg.minLength)) Raw.push_back(&GV);
+        for (GlobalVariable* RG : Raw) {
+            auto* GV = privatizeIfNeeded(RG);
+            if (!GV) continue;
+            auto* CDA = dyn_cast<ConstantDataArray>(GV->getInitializer());
             if (!CDA || !CDA->isString()) continue;
-            Cands.push_back({ &GV, CDA->getAsCString().str(), idx++ });
+            Cands.push_back({ GV, CDA->getAsCString().str(), idx++ });
         }
 
         if (Cands.empty()) return false;
@@ -1027,7 +1236,7 @@ namespace {
             ArrayType* NonceTy = cast<ArrayType>(NonceGV->getValueType());
             const uint64_t CtBytes = CtTy->getNumElements();  // plaintext len + 1
 
-            if (Globals.add(GV, CtGV, NonceGV)) continue;
+            if (Globals.add(GV, CtGV, NonceGV, 0, stringPointerEscapes(GV))) continue;
 
             // Find all functions that use this string global
             llvm::SmallPtrSet<Function*, 16> Seen;
@@ -1161,11 +1370,16 @@ namespace {
         std::vector<Candidate> Cands;
 
         unsigned idx = 0;
-        for (GlobalVariable& GV : M.globals()) {
-            if (!shouldEncrypt(GV, Ctx.Cfg.minLength)) continue;
-            auto* CDA = dyn_cast<ConstantDataArray>(GV.getInitializer());
+        // Snapshot first: privatizeIfNeeded() adds/erases globals.
+        SmallVector<GlobalVariable*, 32> Raw;
+        for (GlobalVariable& GV : M.globals())
+            if (shouldEncrypt(GV, Ctx.Cfg.minLength)) Raw.push_back(&GV);
+        for (GlobalVariable* RG : Raw) {
+            auto* GV = privatizeIfNeeded(RG);
+            if (!GV) continue;
+            auto* CDA = dyn_cast<ConstantDataArray>(GV->getInitializer());
             if (!CDA || !CDA->isString()) continue;
-            Cands.push_back({ &GV, CDA->getAsCString().str(), idx++ });
+            Cands.push_back({ GV, CDA->getAsCString().str(), idx++ });
         }
 
         if (Cands.empty()) return false;
@@ -1287,7 +1501,7 @@ namespace {
             ArrayType* NonceTy = cast<ArrayType>(NonceGV->getValueType());
             const uint64_t CtBytes = CtTy->getNumElements();  // plaintext len + 1
 
-            if (Globals.add(GV, CtGV, NonceGV)) continue;
+            if (Globals.add(GV, CtGV, NonceGV, 0, stringPointerEscapes(GV))) continue;
 
             // Find all functions that use this string global
             llvm::SmallPtrSet<Function*, 16> Seen;
@@ -1641,13 +1855,17 @@ namespace {
             };
 
         std::vector<std::tuple<GlobalVariable*, uint8_t, std::string>> ToEnc;
-        for (GlobalVariable& GV : M.globals()) {
-            if (!shouldEncrypt(GV, Ctx.Cfg.minLength)) continue;
-            auto* CDA = dyn_cast<ConstantDataArray>(GV.getInitializer());
+        SmallVector<GlobalVariable*, 32> Raw;
+        for (GlobalVariable& GV : M.globals())
+            if (shouldEncrypt(GV, Ctx.Cfg.minLength)) Raw.push_back(&GV);
+        for (GlobalVariable* GV : Raw) {
+            GV = privatizeIfNeeded(GV);
+            if (!GV) continue;
+            auto* CDA = dyn_cast<ConstantDataArray>(GV->getInitializer());
             if (!CDA || !CDA->isString()) continue;
             uint8_t K = (uint8_t)(Ctx.KeyRng.u32() & 0xFF);
             if (!K) K = 42;
-            ToEnc.emplace_back(&GV, K, CDA->getAsCString().str());
+            ToEnc.emplace_back(GV, K, CDA->getAsCString().str());
         }
         if (ToEnc.empty()) return false;
 
@@ -1668,7 +1886,7 @@ namespace {
                 ".enc_str");
             EncGV->setAlignment(Align(1));
 
-            if (Globals.add(GV, EncGV, nullptr, Key)) continue;
+            if (Globals.add(GV, EncGV, nullptr, Key, stringPointerEscapes(GV))) continue;
 
             llvm::SmallPtrSet<Function*, 16> Seen;
             llvm::SmallVector<Function*, 16> Users;
@@ -1736,6 +1954,10 @@ PreservedAnalyses StringEncryptionPass::run(Module& M,
             << "\n";
     }
 
+    // Must run before any path: stringPointerEscapes() reads callee capture
+    // attributes that do not exist yet at this pipeline position.
+    bool AttrsChanged = inferLibFuncAttrsForEscapeAnalysis(M);
+
     bool Changed = Ctx.Cfg.useChaCha
         ? StrEncImpl::encryptStringsChaCha(M, Ctx)
         : Ctx.Cfg.useAES
@@ -1747,5 +1969,6 @@ PreservedAnalyses StringEncryptionPass::run(Module& M,
         << " strings, " << (uint64_t)DecryptCallsInserted
         << " call sites\n";
 
-    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    return (Changed || AttrsChanged) ? PreservedAnalyses::none()
+                                     : PreservedAnalyses::all();
 }

@@ -767,8 +767,11 @@ int licensed(int key, int data) { return key ^ data; }
 ### strenc
 
 String encryption — **module-only** pass. Finds string literal globals whose length meets the
-minimum threshold and encrypts them at compile time. A `.init_array` constructor decrypts
-them at process load time.
+minimum threshold and encrypts them at compile time. In the common case each using function
+decrypts the string into a per-call stack buffer. Strings that need a stable address
+(referenced from static aggregates, or whose pointer escapes the function: returned, stored
+into a global, or retained by a callee) are instead decrypted in place by a priority-0 module
+constructor that runs before C++ dynamic initialisation.
 
 Three ciphers are available via the `cipher` key:
 
