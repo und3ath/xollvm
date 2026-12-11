@@ -181,8 +181,11 @@ endif()
 #     reference to llvm::Linker::linkModules (used by StringEncryption /
 #     VMPass). There is only ONE LLVM copy here (the tool's), so no double
 #     global state -- these edges just fix ordering, they don't add a 2nd LLVM.
+#     Analysis + TransformUtils are referenced too: TargetLibraryInfo (strenc's
+#     libc-attribute seeding) and inferNonMandatoryLibFuncAttrs / InlineFunction
+#     / appendToGlobalCtors respectively.
 if(LLVM_OBFUSCATOR_LINK_INTO_TOOLS)
-  set(_OBF_LINK_COMPONENTS LINK_COMPONENTS Linker)
+  set(_OBF_LINK_COMPONENTS LINK_COMPONENTS Linker Analysis TransformUtils)
 else()
   set(_OBF_LINK_COMPONENTS "")
 endif()
