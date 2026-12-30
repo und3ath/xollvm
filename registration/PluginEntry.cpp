@@ -35,6 +35,7 @@
 #include "llvm/Transforms/Obfuscator.h"
 #include "llvm/Transforms/Obfuscator/ObfuscationAnnotationAnalysis.h"
 #include "llvm/Transforms/Obfuscator/ObfDebug.h" // ObfDumpConfigPass (not in umbrella)
+#include "llvm/Transforms/Obfuscator/Utils.h"
 
 using namespace llvm;
 
@@ -49,6 +50,18 @@ static llvm::cl::opt<bool> EnableObfuscationEP(
     llvm::cl::desc("Auto-run the obfuscation module pass in the compile "
                    "pipeline (requires obf: annotations or -obf-all)"),
     llvm::cl::init(false), llvm::cl::Hidden);
+
+namespace {
+// An entry in llvm.global.annotations is a use of its function, so a function
+// that nothing calls any more would stay in the output because of it.
+struct DropObfAnnotationsPass : PassInfoMixin<DropObfAnnotationsPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    return llvm::obf::dropObfAnnotations(M) ? PreservedAnalyses::none()
+                                            : PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+} // namespace
 
 // Canonical registration. Wires every name in ObfPasses.inc into the
 // PassBuilder via the new-PM callback surface. Shared by both build modes.
@@ -86,8 +99,10 @@ static void registerObfuscatorPasses(PassBuilder &PB) {
   // Off by default => the pipeline is byte-identical.
   PB.registerPipelineStartEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel) {
-        if (EnableObfuscationEP)
+        if (EnableObfuscationEP) {
           MPM.addPass(ObfuscationModulePass());
+          MPM.addPass(DropObfAnnotationsPass());
+        }
       });
 
   // Module analyses (queried by the module pass, e.g. ObfReportAnalysis).

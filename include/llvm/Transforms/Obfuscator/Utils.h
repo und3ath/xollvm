@@ -60,6 +60,10 @@ namespace llvm::obf {
 
 	std::vector<std::string> readAnnotations(llvm::Function* F);
 
+	// Remove the "obf:" entries from llvm.global.annotations and keep those of
+	// other tools. Returns true if the module changed.
+	bool dropObfAnnotations(llvm::Module& M);
+
 	llvm::Value* getObfEntropyI32(llvm::IRBuilder<>& B);
 
 	llvm::Value* getObfEntropyI32Stable(llvm::IRBuilder<>& B);

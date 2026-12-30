@@ -94,7 +94,10 @@ There is also a clang extension-point hook: `-mllvm -enable-obfuscation` (hidden
 off) injects `ObfuscationModulePass` at the start of clang's own compile pipeline, so an annotated
 source file obfuscates during a normal `-c` compile with no separate `opt` round-trip. Off by
 default → pipeline byte-identical; still annotation-gated when on, so unannotated code is untouched
-either way.
+either way. The hook then removes the `obf:` entries from `llvm.global.annotations`, so annotated
+functions that end up unused can be dropped by the optimizer; annotations without the `obf:` prefix
+stay. `opt -passes=obfuscation` leaves the list as it is. Regression:
+`python3 utils/test_annotation_cleanup.py --compiler clang++ --plugin /path/to/Obfuscator.so`.
 
 ### Module entry pass
 

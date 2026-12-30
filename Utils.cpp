@@ -71,6 +71,53 @@ namespace llvm::obf {
 		return annotations;
 	}
 
+	bool dropObfAnnotations(Module& M)
+	{
+		GlobalVariable* GA = M.getGlobalVariable("llvm.global.annotations");
+		if (!GA || !GA->hasInitializer())
+			return false;
+
+		auto* Arr = dyn_cast<ConstantArray>(GA->getInitializer());
+		if (!Arr)
+			return false;
+
+		auto isObf = [](const Constant* Entry) {
+			auto* CS = dyn_cast<ConstantStruct>(Entry);
+			if (!CS || CS->getNumOperands() < 2)
+				return false;
+			auto* AnnoGV = dyn_cast<GlobalVariable>(
+				CS->getOperand(1)->stripPointerCasts());
+			if (!AnnoGV || !AnnoGV->hasInitializer())
+				return false;
+			auto* Data = dyn_cast<ConstantDataArray>(AnnoGV->getInitializer());
+			if (!Data || !Data->isString())
+				return false;
+			StringRef Text = Data->getAsString().ltrim();
+			return Text.consume_front("obf") && Text.ltrim().starts_with(":");
+		};
+
+		SmallVector<Constant*, 16> Keep;
+		for (auto& Op : Arr->operands()) {
+			auto* Entry = cast<Constant>(Op);
+			if (!isObf(Entry))
+				Keep.push_back(Entry);
+		}
+		if (Keep.size() == Arr->getNumOperands())
+			return false;
+
+		// The array's type carries its length, so a shorter list needs a new global.
+		if (!Keep.empty()) {
+			auto* NewTy = ArrayType::get(Arr->getType()->getElementType(), Keep.size());
+			auto* NewGA = new GlobalVariable(M, NewTy, GA->isConstant(),
+				GA->getLinkage(), ConstantArray::get(NewTy, Keep), "", GA,
+				GA->getThreadLocalMode(), GA->getAddressSpace());
+			NewGA->copyAttributesFrom(GA);
+			NewGA->takeName(GA);
+		}
+		GA->eraseFromParent();
+		return true;
+	}
+
 	llvm::Value* getSDiffEntropyI32(IRBuilder<>& B, Value* AnchorPtr) {
 		LLVMContext& C = B.getContext();
 		Type* I64 = Type::getInt64Ty(C);
